@@ -45,6 +45,8 @@ class AestheticScorer(torch.nn.Module):
         inputs = self.processor(images=images, return_tensors="pt")
         inputs = {k: v.to(self.dtype).to(self.device) for k, v in inputs.items()}
         embed = self.clip.get_image_features(**inputs)
+        if not isinstance(embed, torch.Tensor):
+            embed = embed.pooler_output
         # normalize embedding
         embed = embed / torch.linalg.vector_norm(embed, dim=-1, keepdim=True)
         return self.mlp(embed).squeeze(1)

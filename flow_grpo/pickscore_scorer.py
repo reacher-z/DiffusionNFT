@@ -35,11 +35,15 @@ class PickScoreScorer(torch.nn.Module):
         )
         text_inputs = {k: v.to(device=self.device) for k, v in text_inputs.items()}
 
-        # Get embeddings
+        # Get embeddings (handle both tensor and BaseModelOutputWithPooling return types)
         image_embs = self.model.get_image_features(**image_inputs)
+        if not isinstance(image_embs, torch.Tensor):
+            image_embs = image_embs.pooler_output
         image_embs = image_embs / image_embs.norm(p=2, dim=-1, keepdim=True)
 
         text_embs = self.model.get_text_features(**text_inputs)
+        if not isinstance(text_embs, torch.Tensor):
+            text_embs = text_embs.pooler_output
         text_embs = text_embs / text_embs.norm(p=2, dim=-1, keepdim=True)
 
         # Calculate scores

@@ -1,0 +1,8 @@
+{"image_path": "images/test_001.jpg", "prompt": "Change the background color to green", "metadata": {}}
+{"image_path": "images/test_001.jpg", "prompt": "Add a red circle in the center", "metadata": {}}
+{"image_path": "images/test_002.jpg", "prompt": "Make the image brighter", "metadata": {}}
+{"image_path": "images/test_002.jpg", "prompt": "Add text saying Hello World", "metadata": {}}
+{"image_path": "images/test_001.jpg", "prompt": "Change the color to purple", "metadata": {}}
+{"image_path": "images/test_002.jpg", "prompt": "Add a border around the image", "metadata": {}}
+{"image_path": "images/test_001.jpg", "prompt": "Make it look like a sunset", "metadata": {}}
+{"image_path": "images/test_002.jpg", "prompt": "Turn it into a painting style", "metadata": {}}
