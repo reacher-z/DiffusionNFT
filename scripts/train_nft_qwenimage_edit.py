@@ -91,6 +91,7 @@ class ImageEditDataset(Dataset):
             "prompt": item["prompt"],
             "image": image,
             "metadata": item.get("metadata", {}),
+            "image_path_raw": image_path,
         }
 
     @staticmethod
@@ -98,7 +99,8 @@ class ImageEditDataset(Dataset):
         prompts = [ex["prompt"] for ex in examples]
         images = [ex["image"] for ex in examples]
         metadatas = [ex["metadata"] for ex in examples]
-        return prompts, images, metadatas
+        image_paths_raw = [ex["image_path_raw"] for ex in examples]
+        return prompts, images, metadatas, image_paths_raw
 
 
 class DistributedKRepeatSampler(Sampler):
@@ -241,6 +243,122 @@ def encode_source_images(pipeline, images, height, width, device, dtype, generat
     return torch.cat(all_image_latents, dim=0)
 
 
+def precompute_all_embeddings(pipeline, train_dataset, test_dataset, device, config, mixed_precision_dtype):
+    """Pre-compute all text encoder + VAE embeddings on GPU before loading transformer.
+
+    With only ~10 dataset items, we compute all embeddings once and cache them,
+    eliminating the CPU text encoding bottleneck during training.
+    """
+    logger.info("Pre-computing text encoder embeddings on GPU...")
+    start_time = time.time()
+
+    # Move text encoder to GPU temporarily (16.6 GB fits alone on 46 GB GPU)
+    pipeline.text_encoder.to(device)
+
+    prompt_cache = {}  # (prompt, image_path) -> (prompt_embeds, prompt_embeds_mask)
+    image_latent_cache = {}  # image_path -> image_latents
+
+    # Collect all unique items from both datasets
+    all_items = []
+    for dataset in [train_dataset, test_dataset]:
+        for idx in range(len(dataset)):
+            all_items.append(dataset[idx])
+
+    # Pre-compute prompt embeddings on GPU
+    for item in all_items:
+        key = (item["prompt"], item["image_path_raw"])
+        if key not in prompt_cache:
+            with torch.no_grad():
+                prompt_embeds, prompt_embeds_mask = pipeline.encode_prompt(
+                    image=item["image"],
+                    prompt=item["prompt"],
+                    device=device,
+                    num_images_per_prompt=1,
+                    max_sequence_length=512,
+                )
+                # Store on CPU to save GPU memory for transformer later
+                prompt_cache[key] = (
+                    prompt_embeds.cpu(),
+                    prompt_embeds_mask.cpu() if prompt_embeds_mask is not None else None,
+                )
+
+    # Pre-compute VAE image latents (VAE is already on device)
+    num_channels_latents = pipeline.transformer.config.in_channels // 4
+    for item in all_items:
+        img_path = item["image_path_raw"]
+        if img_path not in image_latent_cache:
+            with torch.no_grad():
+                img = item["image"]
+                img_resized = pipeline.image_processor.resize(img, config.resolution, config.resolution)
+                img_tensor = pipeline.image_processor.preprocess(img_resized, config.resolution, config.resolution)
+                img_tensor = img_tensor.unsqueeze(2).to(device=device, dtype=torch.float32)
+                image_latents = pipeline._encode_vae_image(image=img_tensor, generator=None)
+                latent_h, latent_w = image_latents.shape[3:]
+                image_latents = pipeline._pack_latents(
+                    image_latents, 1, num_channels_latents, latent_h, latent_w
+                )
+                image_latent_cache[img_path] = image_latents.cpu()
+
+    # Move text encoder back to CPU, aggressively free GPU for transformer
+    pipeline.text_encoder.to("cpu")
+    import gc
+    gc.collect()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+
+    elapsed = time.time() - start_time
+    logger.info(
+        f"Pre-computed {len(prompt_cache)} prompt embeddings and "
+        f"{len(image_latent_cache)} image latents in {elapsed:.1f}s"
+    )
+    return prompt_cache, image_latent_cache
+
+
+def lookup_cached_embeddings(prompt_cache, prompts, image_paths_raw, device):
+    """Look up pre-computed prompt embeddings from cache."""
+    all_prompt_embeds = []
+    all_prompt_masks = []
+    has_mask = False
+
+    for prompt, img_path in zip(prompts, image_paths_raw):
+        embeds, mask = prompt_cache[(prompt, img_path)]
+        all_prompt_embeds.append(embeds)
+        if mask is not None:
+            has_mask = True
+            all_prompt_masks.append(mask)
+        else:
+            all_prompt_masks.append(torch.ones(embeds.shape[:2], dtype=torch.bool))
+
+    # Pad to max sequence length in batch if needed
+    max_seq = max(e.shape[1] for e in all_prompt_embeds)
+    padded_embeds = []
+    padded_masks = []
+    for embeds, mask in zip(all_prompt_embeds, all_prompt_masks):
+        seq_len = embeds.shape[1]
+        if seq_len < max_seq:
+            pad = torch.zeros(embeds.shape[0], max_seq - seq_len, embeds.shape[2], dtype=embeds.dtype)
+            embeds = torch.cat([embeds, pad], dim=1)
+            mask_pad = torch.zeros(mask.shape[0], max_seq - seq_len, dtype=torch.bool)
+            mask = torch.cat([mask, mask_pad], dim=1)
+        padded_embeds.append(embeds)
+        padded_masks.append(mask)
+
+    prompt_embeds = torch.cat(padded_embeds, dim=0).to(device)
+    if has_mask:
+        prompt_embeds_mask = torch.cat(padded_masks, dim=0).to(device)
+    else:
+        prompt_embeds_mask = None
+    return prompt_embeds, prompt_embeds_mask
+
+
+def lookup_cached_image_latents(image_latent_cache, image_paths_raw, device, dtype):
+    """Look up pre-computed VAE image latents from cache."""
+    all_latents = []
+    for img_path in image_paths_raw:
+        all_latents.append(image_latent_cache[img_path])
+    return torch.cat(all_latents, dim=0).to(device=device, dtype=dtype)
+
+
 def eval_fn(
     pipeline,
     test_dataloader,
@@ -254,6 +372,8 @@ def eval_fn(
     mixed_precision_dtype,
     ema,
     transformer_trainable_parameters,
+    prompt_cache,
+    image_latent_cache,
 ):
     if config.train.ema and ema is not None:
         ema.copy_ema_to(transformer_trainable_parameters, store_temp=True)
@@ -281,19 +401,17 @@ def eval_fn(
         disable=not is_main_process(rank),
         position=0,
     ):
-        prompts, source_images, prompt_metadata = test_batch
+        prompts, source_images, prompt_metadata, image_paths_raw = test_batch
 
-        # Encode prompts on CPU
-        prompt_embeds, prompt_embeds_mask = encode_prompts_for_qwenimage(
-            pipeline, prompts, source_images, device
+        # Look up pre-computed embeddings
+        prompt_embeds, prompt_embeds_mask = lookup_cached_embeddings(
+            prompt_cache, prompts, image_paths_raw, device
         )
 
-        # Pre-encode source images with VAE
+        # Look up pre-computed image latents
         with torch.no_grad():
-            image_latents = encode_source_images(
-                pipeline, source_images,
-                config.resolution, config.resolution,
-                device, prompt_embeds.dtype,
+            image_latents = lookup_cached_image_latents(
+                image_latent_cache, image_paths_raw, device, prompt_embeds.dtype
             )
 
         with torch_autocast(enabled=(config.mixed_precision in ["fp16", "bf16"]), dtype=mixed_precision_dtype):
@@ -420,16 +538,32 @@ def main(_):
         dynamic_ncols=True,
     )
 
-    # Memory strategy: text encoder on CPU (8.3B bf16 = ~16.6GB),
-    # only move to GPU when encoding prompts, then move back.
-    # Transformer (~20.4B bf16 = ~40.8GB) + VAE (127M) fit on GPU.
+    # --- Datasets (created early for pre-computation) ---
+    train_dataset = ImageEditDataset(config.dataset, "train")
+    test_dataset = ImageEditDataset(config.dataset, "test")
+
+    # Memory strategy: pre-compute ALL text encoder + VAE embeddings on GPU at startup,
+    # then move text encoder off GPU and load transformer.
+    # Text encoder (8.3B bf16 = ~16.6GB) + VAE (127M) fit on GPU for pre-compute.
+    # Transformer (~20.4B bf16 = ~40.8GB) + VAE (127M) fit on GPU for training.
     pipeline.vae.to(device, dtype=torch.float32)
-    # Text encoder stays on CPU by default
+
+    # Pre-compute all embeddings on GPU (text encoder moves to GPU temporarily)
+    prompt_cache, image_latent_cache = precompute_all_embeddings(
+        pipeline, train_dataset, test_dataset, device, config, mixed_precision_dtype,
+    )
+    # Text encoder is back on CPU after precompute; keep it there
     pipeline.text_encoder.to("cpu", dtype=mixed_precision_dtype or torch.float32)
-    # Also keep processor on CPU
     if hasattr(pipeline, 'processor'):
         pipeline.processor
 
+    # Ensure GPU is fully freed before loading transformer
+    import gc
+    gc.collect()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+
+    # --- Transformer to GPU ---
     transformer = pipeline.transformer.to(device)
 
     # Enable gradient checkpointing for memory efficiency
@@ -480,10 +614,6 @@ def main(_):
         weight_decay=config.train.adam_weight_decay,
         eps=config.train.adam_epsilon,
     )
-
-    # --- Datasets ---
-    train_dataset = ImageEditDataset(config.dataset, "train")
-    test_dataset = ImageEditDataset(config.dataset, "test")
 
     train_sampler = DistributedKRepeatSampler(
         dataset=train_dataset,
@@ -594,7 +724,7 @@ def main(_):
             if hasattr(train_sampler, "set_epoch") and isinstance(train_sampler, DistributedKRepeatSampler):
                 train_sampler.set_epoch(epoch * config.sample.num_batches_per_epoch + i)
 
-            prompts, source_images, prompt_metadata = next(train_iter)
+            prompts, source_images, prompt_metadata, image_paths_raw = next(train_iter)
 
             if i == 0 and epoch % config.eval_freq == 0 and not config.debug:
                 eval_fn(
@@ -610,6 +740,8 @@ def main(_):
                     mixed_precision_dtype,
                     ema,
                     transformer_trainable_parameters,
+                    prompt_cache,
+                    image_latent_cache,
                 )
 
             if i == 0 and epoch % config.save_freq == 0 and is_main_process(rank) and not config.debug:
@@ -625,18 +757,14 @@ def main(_):
                     scaler,
                 )
 
-            # --- Encode source images ---
+            # --- Look up pre-computed embeddings ---
             with torch.no_grad():
-                # Encode prompts (text + source image → text encoder)
-                prompt_embeds, prompt_embeds_mask = encode_prompts_for_qwenimage(
-                    pipeline, prompts, source_images, device
+                prompt_embeds, prompt_embeds_mask = lookup_cached_embeddings(
+                    prompt_cache, prompts, image_paths_raw, device
                 )
 
-                # Encode source images (VAE)
-                image_latents = encode_source_images(
-                    pipeline, source_images,
-                    config.resolution, config.resolution,
-                    device, prompt_embeds.dtype,
+                image_latents = lookup_cached_image_latents(
+                    image_latent_cache, image_paths_raw, device, prompt_embeds.dtype
                 )
 
                 # Compute img_shapes for transformer
